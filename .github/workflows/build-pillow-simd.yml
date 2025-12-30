@@ -1,0 +1,364 @@
+# .github/workflows/build-pillow-simd.yml
+name: Build Pillow-SIMD Wheels
+
+on:
+  workflow_dispatch:
+    inputs:
+      pillow_simd_version:
+        description: 'Pillow-SIMD version (leave empty for latest)'
+        required: false
+        default: ''
+      create_release:
+        description: 'Create a GitHub release with wheels'
+        type: boolean
+        default: true
+
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  # ============================================================
+  # WINDOWS BUILD
+  # ============================================================
+  build-windows:
+    runs-on: windows-latest
+    
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.10', '3.11', '3.12']
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Cache vcpkg packages
+        id: cache-vcpkg
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.VCPKG_INSTALLATION_ROOT }}/installed
+          key: vcpkg-x64-windows-jpeg-zlib-webp-png-tiff-v1
+          restore-keys: |
+            vcpkg-x64-windows-
+
+      - name: Install vcpkg dependencies
+        if: steps.cache-vcpkg.outputs.cache-hit != 'true'
+        run: |
+          vcpkg install zlib libjpeg-turbo libwebp libpng tiff --triplet=x64-windows
+
+      - name: Install Python build tools
+        run: |
+          python -m pip install --upgrade pip wheel delvewheel
+
+      - name: Build Pillow-SIMD wheel
+        shell: cmd
+        env:
+          PILLOW_VERSION: ${{ inputs.pillow_simd_version }}
+        run: |
+          @echo off
+          setlocal EnableDelayedExpansion
+          
+          echo ==========================================
+          echo Building Pillow-SIMD for Windows
+          echo Python: ${{ matrix.python-version }}
+          echo ==========================================
+          
+          REM Use vswhere to find Visual Studio installation (proper way on CI)
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath`) do set VS_PATH=%%i
+          
+          if not exist "!VS_PATH!\VC\Auxiliary\Build\vcvars64.bat" (
+              echo [ERROR] Could not find Visual Studio installation
+              exit /b 1
+          )
+          
+          echo Found Visual Studio at: !VS_PATH!
+          call "!VS_PATH!\VC\Auxiliary\Build\vcvars64.bat"
+          
+          REM Set library paths using GitHub Actions environment variable
+          set "VCPKG_INSTALLED=%VCPKG_INSTALLATION_ROOT%\installed\x64-windows"
+          set "INCLUDE=%INCLUDE%;!VCPKG_INSTALLED!\include"
+          set "LIB=%LIB%;!VCPKG_INSTALLED!\lib"
+          set "ZLIB_ROOT=!VCPKG_INSTALLED!"
+          set "JPEG_ROOT=!VCPKG_INSTALLED!"
+          set "WEBP_ROOT=!VCPKG_INSTALLED!"
+          set "TIFF_ROOT=!VCPKG_INSTALLED!"
+          
+          REM Build the wheel
+          mkdir raw_wheels 2>nul
+          if "!PILLOW_VERSION!"=="" (
+              echo Building latest pillow-simd...
+              python -m pip wheel pillow-simd --no-binary :all: --no-deps -w raw_wheels\
+          ) else (
+              echo Building pillow-simd version !PILLOW_VERSION!...
+              python -m pip wheel pillow-simd==!PILLOW_VERSION! --no-binary :all: --no-deps -w raw_wheels\
+          )
+          
+          if !errorlevel! neq 0 (
+              echo [ERROR] Failed to build wheel
+              exit /b 1
+          )
+          
+          REM Bundle DLLs into the wheel
+          mkdir wheelhouse 2>nul
+          for %%f in (raw_wheels\*.whl) do (
+              echo Bundling DLLs into %%f...
+              delvewheel repair --add-path "!VCPKG_INSTALLED!\bin" "%%f" -w wheelhouse\
+              if !errorlevel! neq 0 (
+                  echo [ERROR] delvewheel failed for %%f
+                  exit /b 1
+              )
+          )
+          
+          echo.
+          echo Successfully built:
+          dir wheelhouse\
+
+      - name: Upload Windows wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheel-windows-py${{ matrix.python-version }}
+          path: wheelhouse/*.whl
+          if-no-files-found: error
+          compression-level: 0  # Wheels are already compressed
+
+  # ============================================================
+  # LINUX BUILD (manylinux_2_28 - latest)
+  # ============================================================
+  build-linux:
+    runs-on: ubuntu-latest
+    
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.10', '3.11', '3.12']
+
+    container:
+      # manylinux_2_28 is the latest, based on AlmaLinux 8
+      # Provides glibc 2.28, compatible with most modern distros
+      image: quay.io/pypa/manylinux_2_28_x86_64
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          # manylinux_2_28 uses dnf (AlmaLinux 8)
+          dnf install -y \
+            libjpeg-turbo-devel \
+            zlib-devel \
+            libwebp-devel \
+            libpng-devel \
+            libtiff-devel \
+            freetype-devel \
+            lcms2-devel \
+            openjpeg2-devel
+
+      - name: Build Pillow-SIMD wheel
+        env:
+          PYTHON_VERSION: ${{ matrix.python-version }}
+          PILLOW_VERSION: ${{ inputs.pillow_simd_version }}
+          # SIMD optimization flags
+          CFLAGS: '-mavx2 -O3 -ffast-math'
+        run: |
+          #!/bin/bash
+          set -euo pipefail
+          
+          echo "=========================================="
+          echo "Building Pillow-SIMD for Linux"
+          echo "Python: ${PYTHON_VERSION}"
+          echo "=========================================="
+          
+          # Convert Python version to manylinux format (3.11 -> cp311)
+          PYTHON_TAG="cp${PYTHON_VERSION//./}"
+          
+          # Find Python binary in manylinux container
+          # Format: /opt/python/cp311-cp311/bin
+          PYBIN="/opt/python/${PYTHON_TAG}-${PYTHON_TAG}/bin"
+          
+          if [[ ! -d "${PYBIN}" ]]; then
+              echo "Looking for Python ${PYTHON_VERSION}..."
+              PYBIN=$(find /opt/python -maxdepth 1 -type d -name "${PYTHON_TAG}*" | head -1)/bin
+          fi
+          
+          if [[ ! -f "${PYBIN}/python" ]]; then
+              echo "[ERROR] Could not find Python ${PYTHON_VERSION}"
+              echo "Available Python versions:"
+              ls -la /opt/python/
+              exit 1
+          fi
+          
+          echo "Using Python: ${PYBIN}/python"
+          "${PYBIN}/python" --version
+          
+          # Install build tools
+          "${PYBIN}/pip" install --upgrade pip wheel auditwheel
+          
+          # Build the wheel
+          mkdir -p raw_wheels wheelhouse
+          
+          if [[ -z "${PILLOW_VERSION}" ]]; then
+              echo "Building latest pillow-simd..."
+              "${PYBIN}/pip" wheel pillow-simd --no-binary :all: --no-deps -w raw_wheels/
+          else
+              echo "Building pillow-simd version ${PILLOW_VERSION}..."
+              "${PYBIN}/pip" wheel "pillow-simd==${PILLOW_VERSION}" --no-binary :all: --no-deps -w raw_wheels/
+          fi
+          
+          # Repair wheel for manylinux compatibility (bundles .so files)
+          for whl in raw_wheels/*.whl; do
+              echo "Repairing ${whl} for manylinux_2_28..."
+              auditwheel repair "${whl}" -w wheelhouse/ --plat manylinux_2_28_x86_64
+          done
+          
+          echo ""
+          echo "Successfully built:"
+          ls -la wheelhouse/
+
+      - name: Upload Linux wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheel-linux-py${{ matrix.python-version }}
+          path: wheelhouse/*.whl
+          if-no-files-found: error
+          compression-level: 0
+
+  # ============================================================
+  # COMBINE ARTIFACTS & CREATE RELEASE
+  # ============================================================
+  release:
+    needs: [build-windows, build-linux]
+    runs-on: ubuntu-latest
+    if: ${{ inputs.create_release == true || startsWith(github.ref, 'refs/tags/') }}
+    
+    permissions:
+      contents: write  # Required for creating releases
+
+    steps:
+      - name: Download all wheels
+        uses: actions/download-artifact@v4
+        with:
+          path: wheels
+          pattern: wheel-*
+          merge-multiple: true
+
+      - name: Display downloaded wheels
+        run: |
+          echo "=========================================="
+          echo "Downloaded wheels:"
+          echo "=========================================="
+          ls -la wheels/
+          echo ""
+          echo "Wheel details:"
+          for whl in wheels/*.whl; do
+              echo "  - $(basename $whl)"
+          done
+
+      - name: Extract version from wheel filename
+        id: version
+        run: |
+          # Get version from first wheel file
+          WHEEL_FILE=$(ls wheels/*.whl | head -1)
+          FILENAME=$(basename "$WHEEL_FILE")
+          
+          # Extract version: pillow_simd-9.0.0.post1-cp311-... -> 9.0.0.post1
+          VERSION=$(echo "$FILENAME" | sed -n 's/.*pillow_simd-\([^-]*\)-.*/\1/p')
+          
+          if [[ -z "$VERSION" ]]; then
+              # Fallback: try Pillow_SIMD (capital P)
+              VERSION=$(echo "$FILENAME" | sed -n 's/.*Pillow_SIMD-\([^-]*\)-.*/\1/p')
+          fi
+          
+          echo "Detected version: $VERSION"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          
+          # Create release tag
+          RELEASE_TAG="v${VERSION}"
+          echo "release_tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Generate release notes
+        id: notes
+        run: |
+          cat << 'EOF' > release_notes.md
+          ## Pillow-SIMD Pre-built Wheels
+          
+          Ready-to-use wheels with **all dependencies bundled**. No system packages required!
+          
+          ### 🚀 Installation
+          
+          Download the wheel matching your platform and Python version, then:
+          
+          ```bash
+          pip install ./pillow_simd-*.whl
+          ```
+          
+          Or install directly from this release:
+          
+          ```bash
+          # Example for Python 3.11 on Linux
+          pip install https://github.com/${{ github.repository }}/releases/download/${{ steps.version.outputs.release_tag }}/pillow_simd-${{ steps.version.outputs.version }}-cp311-cp311-manylinux_2_28_x86_64.whl
+          ```
+          
+          ### 📦 Included Platforms
+          
+          | Platform | Python Versions | Architecture |
+          |----------|-----------------|--------------|
+          | Windows  | 3.10, 3.11, 3.12 | x86_64 (AMD64) |
+          | Linux    | 3.10, 3.11, 3.12 | x86_64 (manylinux_2_28) |
+          
+          ### ⚡ Optimizations
+          
+          - **SIMD**: AVX2 instructions enabled
+          - **Compiler**: `-O3 -ffast-math` (Linux)
+          
+          ### 📚 Bundled Libraries
+          
+          - libjpeg-turbo (fast JPEG codec)
+          - zlib (PNG compression)
+          - libwebp (WebP support)
+          - libpng (PNG support)
+          - libtiff (TIFF support)
+          - freetype (font rendering)
+          - lcms2 (color management)
+          - openjpeg (JPEG 2000 support)
+          
+          ### 🔧 Compatibility
+          
+          - **Linux**: glibc 2.28+ (Ubuntu 20.04+, Debian 10+, RHEL 8+, Fedora 29+)
+          - **Windows**: Windows 10/11, Server 2016+
+          
+          EOF
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.version.outputs.release_tag }}
+          name: Pillow-SIMD ${{ steps.version.outputs.version }}
+          body_path: release_notes.md
+          files: wheels/*.whl
+          fail_on_unmatched_files: true
+          make_latest: true
+
+  # ============================================================
+  # SUMMARY JOB
+  # ============================================================
+  summary:
+    needs: [build-windows, build-linux]
+    runs-on: ubuntu-latest
+    if: always()
+    
+    steps:
+      - name: Build Summary
+        run: |
+          echo "## Build Summary" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "| Platform | Status |" >> $GITHUB_STEP_SUMMARY
+          echo "|----------|--------|" >> $GITHUB_STEP_SUMMARY
+          echo "| Windows | ${{ needs.build-windows.result == 'success' && '✅ Success' || '❌ Failed' }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Linux | ${{ needs.build-linux.result == 'success' && '✅ Success' || '❌ Failed' }} |" >> $GITHUB_STEP_SUMMARY
